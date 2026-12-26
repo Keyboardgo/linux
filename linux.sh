@@ -433,6 +433,54 @@ f2b_manage() {
     return "$rc"
 }
 
+mount_disk() (
+    local dev name target fs serial uuid points b table=/etc/fstab
+    (( EUID == 0 )) || { echo '请用 sudo kjs 挂载数据盘。'; return 1; }
+    lsblk -p -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS || return 1
+    read -r -p '输入数据设备路径（例如 /dev/vdb1，回车取消）：' dev || return 1
+    [[ -n $dev ]] || return 0
+    [[ $dev == /dev/* && -b $dev ]] && dev=$(readlink -f -- "$dev") || { echo '不是有效的块设备。'; return 1; }
+    lock_task mount || { echo '另一个挂载操作正在进行。'; return 1; }
+    inspect_disk() {
+        local kind
+        kind=$(lsblk -nr -o TYPE -- "$dev") && [[ $kind == disk || $kind == part ]] &&
+            blkid -p -s TYPE -o value -- "$dev"
+    }
+    fs=$(inspect_disk) || { echo '设备正在使用、有子设备或无可识别的文件系统。'; return 1; }
+    case $fs in ext2|ext3|ext4|xfs|vfat|exfat) ;; *) echo "不支持挂载此类型：$fs"; return 1;; esac
+    serial=$(lsblk -dnro MAJ:MIN -- "$dev") || return 1
+    uuid=$(blkid -p -s UUID -o value -- "$dev") && [[ $uuid =~ ^[[:xdigit:]-]+$ ]] &&
+        [[ $(blkid -c /dev/null -t "UUID=$uuid" -o device) == "$dev" ]] || { echo '无法确认唯一的文件系统 UUID。'; return 1; }
+    points=$(lsblk -nr -o MOUNTPOINTS -- "$dev") || return 1
+    if [[ -z $points ]]; then
+        read -r -p "挂载目录名 [/mnt/${dev##*/}]（只输入名称）：" name || return 1
+        name=${name:-${dev##*/}}
+    else
+        [[ $points =~ ^/mnt/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$ ]] || { echo '仅支持单独挂载在 /mnt 下的数据盘。'; return 1; }
+        name=${BASH_REMATCH[1]}
+    fi
+    target=/mnt/$name
+    [[ $name =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]] || { echo '目录名无效。'; return 1; }
+    [[ -d /mnt && ! -L /mnt && ! -L $target && ( -n $points || ! -e $target ) ]] || { echo '挂载目录不可用。'; return 1; }
+    [[ -f $table && ! -L $table ]] || { echo 'fstab 不可用。'; return 1; }
+    if findmnt --fstab --evaluate --source "$dev" >/dev/null || findmnt --fstab --mountpoint "$target" >/dev/null; then
+        echo 'fstab 中已有该设备或目录的配置，未重复写入。'; return 1
+    fi
+    confirm "将 $dev 挂载到 $target，并将 UUID=$uuid 写入 /etc/fstab 以便开机自动挂载？" || return 0
+    [[ $(inspect_disk) == "$fs" && $(blkid -p -s UUID -o value -- "$dev") == "$uuid" && $(lsblk -dnro MAJ:MIN -- "$dev") == "$serial" ]] || { echo '设备状态已变化，已取消。'; return 1; }
+    b=$(backup) && cp --preserve=all -- "$table" "$b/fstab" && cp -- "$b/fstab" "$b/candidate" || return 1
+    printf '\nUUID=%s %s %s nosuid,nodev,nofail 0 0\n' "$uuid" "$target" "$fs" >> "$b/candidate" || return 1
+    if [[ -z $points ]]; then
+        [[ -z $(lsblk -nr -o MOUNTPOINTS -- "$dev") ]] && mkdir -m 755 -- "$target" || return 1
+        mount -t "$fs" -o nosuid,nodev -- "$dev" "$target" || { rmdir -- "$target"; return 1; }
+    fi
+    [[ $(findmnt -nro MAJ:MIN --mountpoint "$target") == "$serial" ]] &&
+        findmnt --verify --tab-file "$b/candidate" && [[ ! -L $table ]] && cmp -s "$table" "$b/fstab" &&
+        replace_source "$table" "$b/candidate" "$b/fstab" || { echo '未保存开机配置，当前挂载保持不变。'; return 1; }
+    [[ ! -d /run/systemd/system ]] || systemctl daemon-reload || echo '请执行 systemctl daemon-reload 重新加载配置。' >&2
+    echo "已配置开机自动挂载：UUID=$uuid → $target；原配置备份：$b/fstab"
+)
+
 server_ops() (
     local unit
     case $1 in
@@ -452,6 +500,7 @@ server_ops() (
            ((EUID == 0)) || { echo '请用 sudo kjs 刷新软件包索引。'; return 1; }
            confirm '刷新 APT 索引（不升级软件包）？' || return 0
            apt_refresh ;;
+        6) mount_disk ;;
     esac
 )
 
@@ -528,14 +577,14 @@ main() {
     install_kjs || echo 'kjs 入口未更新，仍可通过本脚本打开菜单。' >&2
     while :; do
         case $page in main) printf '\nLinux 工具箱 | kjs\n1. 系统换源\n2. SSH 模式\n3. Fail2ban\n4. 服务器运维\n5、系统升级\n6、系统清理垃圾\n0. 退出\n';;
-            ops) printf '\n服务器运维\n1. 系统、负载、内存和磁盘概览\n2. 查看本机监听端口及进程\n3. 查看失败的 systemd 服务\n4. 查看服务日志（本次启动，最近 50 条）\n5. 刷新 APT 索引\n0. 返回\n';;
+            ops) printf '\n服务器运维\n1. 系统、负载、内存和磁盘概览\n2. 查看本机监听端口及进程\n3. 查看失败的 systemd 服务\n4. 查看服务日志（本次启动，最近 50 条）\n5. 刷新 APT 索引\n6. 挂载数据盘\n0. 返回\n';;
             repo) printf '\n系统换源\n1. 阿里源\n2. 官方源\n0. 返回\n';;
             ssh) printf '\nSSH 模式\n1. 开启密钥登录，关闭密码登录\n2. 关闭密钥登录，开启密码登录\n3. 修改 SSH 端口\n0. 返回\n';;
             f2b) printf '\nFail2ban\n1. 安装 Fail2ban\n2. 配置 Fail2ban\n0. 返回\n';;
             jail) printf '\n配置 Fail2ban\n1. 查看封禁状态\n2. 按 IP 解封\n0. 返回\n';; esac
         read -r -p '请选择：' n || break
         case $page:$n in main:1) page=repo;; main:2) page=ssh;; main:3) page=f2b;; main:0) break;; jail:0) page=f2b;; *:0) page=main;;
-            main:4) page=ops;; main:5) sources trixie;; main:6) clean_system;; ops:[1-5]) server_ops "$n";;
+            main:4) page=ops;; main:5) sources trixie;; main:6) clean_system;; ops:[1-6]) server_ops "$n";;
             ssh:1) ssh_mode key;; ssh:2) ssh_mode password;; ssh:3) ssh_port;;
             f2b:1) f2b_install;; f2b:2) page=jail;; jail:1) f2b_manage status;; jail:2) f2b_manage unban;;
             repo:1) sources ali;; repo:2) sources official;; *) echo '无效选项。';; esac
