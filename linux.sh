@@ -475,18 +475,30 @@ render_trixie() {
 }
 
 install_kjs() (
-    local dest=/usr/local/bin/kjs self tmp
-    self=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
+    local dest=/usr/local/bin/kjs self tmp download=''
+    if [[ -f ${BASH_SOURCE[0]} ]]; then
+        self=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
+    else
+        # Process substitution is a consumed pipe, not a reusable script file.
+        download=$(mktemp) || return 1
+        trap 'rm -f -- "$download"' EXIT
+        curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/Keyboardgo/linux/main/linux.sh -o "$download" &&
+            grep -Fqx '# kjs-linux-toolbox' "$download" && bash -n "$download" || { echo '未取得有效的工具箱脚本，未安装。' >&2; return 1; }
+        self=$download
+    fi
     if [[ $self == "$dest" ]]; then
         [[ ${1:-} != --install ]] || { echo '请对上传的新版 linux.sh 执行 --install，而不是对已安装的 kjs 执行。' >&2; return 1; }
         return 0
     fi
-    (( EUID == 0 )) || { printf '未更新 %s。请运行：sudo bash %q --install\n' "$dest" "$self" >&2; return 1; }
+    if (( EUID != 0 )); then
+        echo '安装 kjs 到 /usr/local/bin 需要 sudo 授权。' >&2
+        sudo -- bash "$self" --install; return $?
+    fi
     if [[ -L $dest || -e $dest ]] && ! { [[ -f $dest && ! -L $dest ]] && grep -Fqx '# kjs-linux-toolbox' "$dest"; }; then echo "$dest 已被其他文件占用，未覆盖。"; return 1; fi
     install -d /usr/local/bin && tmp=$(mktemp /usr/local/bin/.kjs.XXXXXXXX) || return 1
-    trap 'rm -f -- "$tmp"' EXIT
+    trap 'rm -f -- "$tmp"; [[ -z $download ]] || rm -f -- "$download"' EXIT
     install -m 755 -- "$self" "$tmp" && bash -n "$tmp" && cmp -s -- "$self" "$tmp" && mv -fT -- "$tmp" "$dest" &&
-        cmp -s -- "$self" "$dest" && printf '已更新并核对：%s → %s\n' "$self" "$dest"
+        cmp -s -- "$self" "$dest" && echo '已安装 kjs，以后输入 kjs 即可打开菜单。'
 )
 
 clean_system() (
