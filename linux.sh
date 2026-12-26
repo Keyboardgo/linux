@@ -434,7 +434,7 @@ f2b_manage() {
 }
 
 mount_disk() (
-    local dev name target fs serial uuid points b table=/etc/fstab
+    local dev name target fs serial uuid points b created=0 table=/etc/fstab
     (( EUID == 0 )) || { echo '请用 sudo kjs 挂载数据盘。'; return 1; }
     lsblk -p -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS || return 1
     read -r -p '输入数据设备路径（例如 /dev/vdb1，回车取消）：' dev || return 1
@@ -453,15 +453,21 @@ mount_disk() (
         [[ $(blkid -c /dev/null -t "UUID=$uuid" -o device) == "$dev" ]] || { echo '无法确认唯一的文件系统 UUID。'; return 1; }
     points=$(lsblk -nr -o MOUNTPOINTS -- "$dev") || return 1
     if [[ -z $points ]]; then
-        read -r -p "挂载目录名 [/mnt/${dev##*/}]（只输入名称）：" name || return 1
+        read -r -p "挂载位置 [/mnt/${dev##*/}]（目录名、/mnt/目录名 或 /www）：" name || return 1
         name=${name:-${dev##*/}}
     else
-        [[ $points =~ ^/mnt/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$ ]] || { echo '仅支持单独挂载在 /mnt 下的数据盘。'; return 1; }
-        name=${BASH_REMATCH[1]}
+        name=$points
     fi
-    target=/mnt/$name
-    [[ $name =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]] || { echo '目录名无效。'; return 1; }
-    [[ -d /mnt && ! -L /mnt && ! -L $target && ( -n $points || ! -e $target ) ]] || { echo '挂载目录不可用。'; return 1; }
+    if [[ $name == /www ]]; then target=/www
+    elif [[ $name =~ ^(/mnt/)?([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$ && -d /mnt && ! -L /mnt ]]; then target=/mnt/${BASH_REMATCH[2]}
+    else echo '仅支持 /www 或 /mnt 下的单个目录。'; return 1; fi
+    available_target() {
+        local entry
+        [[ ! -L $target ]] || return 1
+        [[ ! -e $target ]] || { [[ -d $target ]] && ! mountpoint -q -- "$target" &&
+            entry=$(find "$target" -mindepth 1 -maxdepth 1 -printf x -quit) && [[ -z $entry ]]; }
+    }
+    if [[ -z $points ]] && ! available_target; then echo "$target 不可用：需要不存在或未挂载的空目录，不会覆盖原有文件。"; return 1; fi
     [[ -f $table && ! -L $table ]] || { echo 'fstab 不可用。'; return 1; }
     if findmnt --fstab --evaluate --source "$dev" >/dev/null || findmnt --fstab --mountpoint "$target" >/dev/null; then
         echo 'fstab 中已有该设备或目录的配置，未重复写入。'; return 1
@@ -471,8 +477,9 @@ mount_disk() (
     b=$(backup) && cp --preserve=all -- "$table" "$b/fstab" && cp -- "$b/fstab" "$b/candidate" || return 1
     printf '\nUUID=%s %s %s nosuid,nodev,nofail 0 0\n' "$uuid" "$target" "$fs" >> "$b/candidate" || return 1
     if [[ -z $points ]]; then
-        [[ -z $(lsblk -nr -o MOUNTPOINTS -- "$dev") ]] && mkdir -m 755 -- "$target" || return 1
-        mount -t "$fs" -o nosuid,nodev -- "$dev" "$target" || { rmdir -- "$target"; return 1; }
+        points=$(lsblk -nr -o MOUNTPOINTS -- "$dev") && [[ -z $points ]] && available_target || { echo '设备或目录状态已变化，已取消。'; return 1; }
+        if [[ ! -d $target ]]; then mkdir -m 755 -- "$target" || return 1; created=1; fi
+        mount -t "$fs" -o nosuid,nodev -- "$dev" "$target" || { ((created)) && rmdir -- "$target"; return 1; }
     fi
     [[ $(findmnt -nro MAJ:MIN --mountpoint "$target") == "$serial" ]] &&
         findmnt --verify --tab-file "$b/candidate" && [[ ! -L $table ]] && cmp -s "$table" "$b/fstab" &&
